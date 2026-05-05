@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import time
+import shutil
 
 # --- SYS-PATH ROUTING ---
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -12,19 +13,23 @@ root_dir = os.path.dirname(src_dir)
 if root_dir not in sys.path:
     sys.path.append(root_dir)
 
+# --- IMPORTS ---
 from src.engine.retriever import process_document
 from src.engine.models import get_gpt_response, get_gemini_response
 from src.eval.judge import evaluate_responses
 from src.utils.helpers import extract_json
 from src.eval.validation import validate_output
 from src.utils.exporter import export_chat_history
+from src.engine.mcp_client import get_context_from_mcp
+
+# Import your ingestion logic directly!
+from src.engine.ingest import ingest_data 
 
 # --- PAGE CONFIG & CUSTOM CSS (BEAUTIFICATION) ---
 st.set_page_config(page_title="RAG Arena", layout="wide", page_icon="🏛️")
 
 st.markdown("""
     <style>
-    /* Sleek Metric Cards */
     div[data-testid="metric-container"] {
         background-color: #1E1E2E;
         border: 1px solid #303046;
@@ -32,10 +37,8 @@ st.markdown("""
         border-radius: 10px;
         box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
     }
-    /* Model Headers */
     .gpt-header { color: #4A90E2; font-weight: bold; }
     .gemini-header { color: #F5A623; font-weight: bold; }
-    /* Clean up the expander UI */
     .streamlit-expanderHeader { font-weight: bold; color: #A0A0B5; }
     </style>
 """, unsafe_allow_html=True)
@@ -54,25 +57,51 @@ st.title("LLM Arena (GPT Vs Gemini)")
 st.markdown("Upload documents and evaluate multi-agent orchestration pipelines dynamically.")
 
 # --- SIDEBAR & SCOREBOARD ---
-# --- SIDEBAR & SCOREBOARD ---
 with st.sidebar:
+    st.header("⚙️ Backend Engine")
+    backend_engine = st.radio(
+        "Select Context Retrieval Engine:",
+        ["Original In-Memory DB", "MCP Persistent Server"],
+        help="Switch between your temporary memory and your permanent hard-drive microservice."
+    )
+    
+    st.divider()
     st.header("1. Data Ingestion")
     
-    # Use tabs to separate upload methods
     tab1, tab2 = st.tabs(["Local File", "YouTube URL"])
-    
     with tab1:
-        # Changed variable name to avoid overwriting
         file_input = st.file_uploader("Upload Context", type=["pdf", "txt", "csv", "png", "jpg", "jpeg"])
     with tab2:
-        # Changed variable name to avoid overwriting
         url_input = st.text_input("Paste YouTube Video Link")
         
-    # --- PROPER ROUTING LOGIC ---
-    # Prioritize the file upload, otherwise use the URL
     uploaded_file = file_input
     youtube_url = url_input if url_input and url_input.strip() != "" else None
     
+    # --- NEW: DATABASE MANAGEMENT ---
+    st.divider()
+    st.header("🧹 Database Management")
+    
+    if st.button("🗑️ Clear In-Memory DB", use_container_width=True):
+        st.session_state.retriever = None
+        st.session_state.messages = []
+        st.session_state.current_file = None
+        st.success("Temporary In-Memory database wiped!")
+        
+    if st.button("🚨 Wipe MCP Database", use_container_width=True, type="primary"):
+        db_path = os.path.abspath(os.path.join(root_dir, "data/vector_db"))
+        try:
+            if os.path.exists(db_path):
+                shutil.rmtree(db_path) # Physically deletes the folder
+                st.session_state.messages = []
+                st.session_state.current_file = None
+                st.success("MCP Persistent Database has been completely wiped!")
+            else:
+                st.info("MCP Database is already empty.")
+        except PermissionError:
+            st.error("Cannot wipe database. It is currently locked by another process. (Try quitting Claude Desktop first).")
+        except Exception as e:
+            st.error(f"Error wiping database: {e}")
+
     st.divider()
     st.header("2. Pipeline Settings")
     selected_judge = st.selectbox(
@@ -108,7 +137,6 @@ with st.sidebar:
         )
 
 # --- DOCUMENT PROCESSING ---
-# Determine the active data source
 active_source = None
 is_url = False
 
@@ -124,20 +152,32 @@ if active_source is not None:
         st.session_state.messages = [] 
         st.session_state.scoreboard = {"GPT": {"acc": [], "comp": []}, "Gemini": {"acc": [], "comp": []}}
         
-        with st.spinner("Building VectorDB Pipeline..."):
-            if is_url:
-                # Process URL directly
-                st.session_state.retriever = process_document(youtube_url)
-            else:
-                # Process local file
-                with tempfile.NamedTemporaryFile(delete=False, suffix=f".{active_source.split('.')[-1]}") as tmp_file:
-                    tmp_file.write(uploaded_file.getvalue())
-                    tmp_file_path = tmp_file.name
+        # --- DYNAMIC INGESTION ROUTING ---
+        if backend_engine == "Original In-Memory DB":
+            with st.spinner("Building Temporary VectorDB Pipeline..."):
+                if is_url:
+                    st.session_state.retriever = process_document(youtube_url)
+                else:
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=f".{active_source.split('.')[-1]}") as tmp_file:
+                        tmp_file.write(uploaded_file.getvalue())
+                        tmp_file_path = tmp_file.name
+                    
+                    st.session_state.retriever = process_document(tmp_file_path)
+                    os.unlink(tmp_file_path) 
+            st.success(f"Ingested: {active_source} into Temporary Memory.")
                 
-                st.session_state.retriever = process_document(tmp_file_path)
-                os.unlink(tmp_file_path) 
-                
-        st.success(f"Ingested: {active_source}. Memory initialized.")
+        elif backend_engine == "MCP Persistent Server":
+            with st.spinner(f"Permanently writing {active_source} to MCP Database..."):
+                if is_url:
+                    ingest_data(youtube_url)
+                else:
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=f".{active_source.split('.')[-1]}") as tmp_file:
+                        tmp_file.write(uploaded_file.getvalue())
+                        tmp_file_path = tmp_file.name
+                    
+                    ingest_data(tmp_file_path)
+                    os.unlink(tmp_file_path)
+            st.success(f"✅ Successfully appended {active_source} to the persistent MCP Database!")
 
 # --- UI RENDER HELPER ---
 def render_arena_turn(gpt_ans, gemini_ans, eval_data, gpt_valid, gemini_valid):
@@ -145,7 +185,7 @@ def render_arena_turn(gpt_ans, gemini_ans, eval_data, gpt_valid, gemini_valid):
     
     col1, col2 = st.columns(2)
     with col1:
-        st.markdown("<h3 class='gpt-header'> GPT-4o-mini Output</h3>", unsafe_allow_html=True)
+        st.markdown("<h3 class='gpt-header'> GPT Output</h3>", unsafe_allow_html=True)
         if not gpt_valid[0]: st.warning(f" Validation Flag: {gpt_valid[1]}")
         st.write(gpt_ans)
         m1, m2 = st.columns(2)
@@ -154,7 +194,7 @@ def render_arena_turn(gpt_ans, gemini_ans, eval_data, gpt_valid, gemini_valid):
         st.info(f"**Feedback:** {eval_data.get('Model A', {}).get('Feedback', '')}")
     
     with col2:
-        st.markdown("<h3 class='gemini-header'> Gemini Flash Output</h3>", unsafe_allow_html=True)
+        st.markdown("<h3 class='gemini-header'> Gemini Output</h3>", unsafe_allow_html=True)
         if not gemini_valid[0]: st.warning(f" Validation Flag: {gemini_valid[1]}")
         st.write(gemini_ans)
         m1, m2 = st.columns(2)
@@ -163,15 +203,15 @@ def render_arena_turn(gpt_ans, gemini_ans, eval_data, gpt_valid, gemini_valid):
         st.info(f"**Feedback:** {eval_data.get('Model B', {}).get('Feedback', '')}")
 
 # --- CHAT INTERFACE ---
-if st.session_state.retriever is not None:
+if backend_engine == "MCP Persistent Server" or st.session_state.retriever is not None:
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
             if msg["role"] == "user":
                 st.markdown(msg["content"])
             else:
-                with st.expander(" Pipeline Trace: Retrieved Chunks"):
+                with st.expander(" Pipeline Trace: Retrieved Context"):
                     for i, chunk in enumerate(msg["chunks"]):
-                        st.code(f"Chunk {i+1}\n{chunk}", language="text")
+                        st.code(f"Context Node {i+1}\n{chunk}", language="text")
                 render_arena_turn(msg["gpt_ans"], msg["gemini_ans"], msg["eval_data"], msg["gpt_valid"], msg["gemini_valid"])
             
     if question := st.chat_input("Test the pipeline..."):
@@ -182,16 +222,24 @@ if st.session_state.retriever is not None:
         history_str = "\n".join([f"{m['role'].capitalize()}: {m['content']}" for m in st.session_state.messages[:-1]])
 
         with st.chat_message("assistant"):
-            with st.spinner("Querying Vector Store & Re-ranking..."):
-                docs = st.session_state.retriever.invoke(question)
-                chunk_texts = [d.page_content for d in docs]
-                context = "\n\n".join([f"Chunk {i+1}:\n{text}" for i, text in enumerate(chunk_texts)])
+            
+            with st.spinner(f"Querying {backend_engine}..."):
+                if backend_engine == "Original In-Memory DB":
+                    if st.session_state.retriever is None:
+                        st.error("Please upload a document or URL first to use the Original In-Memory DB.")
+                        st.stop()
+                    docs = st.session_state.retriever.invoke(question)
+                    chunk_texts = [d.page_content for d in docs]
+                    context = "\n\n".join([f"Chunk {i+1}:\n{text}" for i, text in enumerate(chunk_texts)])
+                else:
+                    # New MCP Logic
+                    context = get_context_from_mcp(question)
+                    chunk_texts = [context] 
                 
             with st.spinner("Generating Agent Responses..."):
                 gpt_ans = get_gpt_response(context, question, history_str)
                 gemini_ans = get_gemini_response(context, question, history_str)
                 
-                # --- NEW: APPLY VALIDATION FRAMEWORK ---
                 gpt_valid = validate_output(gpt_ans)
                 gemini_valid = validate_output(gemini_ans)
                 
@@ -202,10 +250,8 @@ if st.session_state.retriever is not None:
                         evaluation = evaluate_responses(context, question, gpt_ans, gemini_ans, judge_choice=selected_judge)
                         break 
                     except Exception as e:
-                        if attempt < 2:
-                            time.sleep(2)
-                        else:
-                            st.error(f"Judge API failed: {e}")
+                        if attempt < 2: time.sleep(2)
+                        else: st.error(f"Judge API failed: {e}")
 
             if evaluation:
                 eval_data = extract_json(evaluation)
@@ -220,12 +266,12 @@ if st.session_state.retriever is not None:
                     st.session_state.messages.append({
                         "role": "assistant", 
                         "content": f"GPT: {gpt_ans}\nGemini: {gemini_ans}",
-                        "question": question, # Saved for the CSV export
+                        "question": question, 
                         "gpt_ans": gpt_ans,
                         "gemini_ans": gemini_ans,
                         "eval_data": eval_data,
                         "chunks": chunk_texts,
-                        "gpt_valid": gpt_valid, # Save validation results
+                        "gpt_valid": gpt_valid, 
                         "gemini_valid": gemini_valid
                     })
                     st.rerun()
